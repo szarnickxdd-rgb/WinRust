@@ -2351,20 +2351,45 @@ mod desk {
 
     /// Where the primary monitor's icon area starts in list pixels. Positions are relative to it, so a monitor plugged in on
     /// the left or a bar on top does not shift the saved icons.
-    fn origin() -> (i32, i32) {
+    fn origin(list: HWND) -> (i32, i32) {
         let (vx, vy, ..) = virt();
-        (-vx + desk_sides().0, -vy + desk_top())
+        let (mx, my) = overhang(list);
+        (-vx + desk_sides().0 + mx, -vy + desk_top() + my)
+    }
+
+    /// How far the drawn tile (desk_alpha: centred on the list's icon rect, label under it) reaches left of and above
+    /// an item's position. The list puts an item's position at its icon, so a tile at x = 0 hung its label and highlight
+    /// over the edge, onto a monitor on the left. Measured on item 0, which every relayout has.
+    fn overhang(list: HWND) -> (i32, i32) {
+        let mut pt = POINT { x: 0, y: 0 };
+        let mut ri = RECT { left: LVIR_ICON as i32, ..Default::default() };
+        if put(list, LVM_GETITEMCOUNT, 0, 0) <= 0
+            || put(list, LVM_GETITEMPOSITION, 0, &mut pt as *mut _ as isize) == 0
+            || put(list, LVM_GETITEMRECT, 0, &mut ri as *mut _ as isize) == 0
+            || ri.right <= ri.left
+        {
+            return (0, 0);
+        }
+        let icon_px = ui::sc((32 * desktop_scale() as i32 + 50) / 100).max(1);
+        let sp = put(list, LVM_GETITEMSPACING, 0, 0) as u32;
+        let (cell_w, cell_h) = (((sp & 0xFFFF) as i32).max(icon_px + ui::sc(28)), ((sp >> 16) as i32).max(icon_px + ui::sc(36)));
+        // the item moved to a spot far from every edge, so compute_tile_rect's clamping to the window does not apply
+        const FAR: i32 = 1 << 20;
+        let (cx, iy) = (FAR + (ri.left + ri.right) / 2 - pt.x, FAR + (ri.top + ri.bottom - icon_px) / 2 - pt.y);
+        let (tile, ..) = desk_alpha::compute_tile_rect(cx, iy, icon_px, cell_w, cell_h, 20, ui::sc(6), ui::sc(5), ui::sc(6), i32::MAX, i32::MAX);
+        let gap = ui::sc(2);
+        ((FAR - tile.left + gap).clamp(0, cell_w / 2), (FAR - tile.top + gap).clamp(0, cell_h / 2))
     }
 
     fn pos(list: HWND, i: usize) -> (i32, i32) {
         let mut p = POINT { x: 0, y: 0 };
         put(list, LVM_GETITEMPOSITION, i, &mut p as *mut _ as isize);
-        let o = origin();
+        let o = origin(list);
         (p.x - o.0, p.y - o.1)
     }
 
     fn set_pos(list: HWND, i: usize, (x, y): (i32, i32)) {
-        let o = origin();
+        let o = origin(list);
         let p = POINT { x: x + o.0, y: y + o.1 };
         put(list, LVM_SETITEMPOSITION32, i, &p as *const _ as isize);
     }
@@ -2396,14 +2421,15 @@ mod desk {
             let s = put(list, LVM_GETITEMSPACING, 0, 0) as u32;
             let (cx, cy) = (((s & 0xFFFF) as i32).max(1), ((s >> 16) as i32).max(1));
             let (vx, vy, ..) = virt();
-            let o = origin();
+            let o = origin(list);
+            let (mx, my) = overhang(list); // origin() already includes it: the primary area ends that much sooner
             let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
             // the primary monitor first, without the bar's strips; of the others their work area (topbar has a bar there too)
             let (l, r) = desk_sides();
-            let mut areas = vec![(0, 0, sw - l - r, sh - desk_top() - desk_bottom())];
+            let mut areas = vec![(0, 0, sw - l - r - mx, sh - desk_top() - desk_bottom() - my)];
             areas.extend(super::wall::monitors(vx, vy).iter().filter(|m| (m.left, m.top) != (-vx, -vy)).map(|m| {
                 let w = work_area(*m, (vx, vy));
-                (w.left - o.0, w.top - o.1, w.right - o.0, w.bottom - o.1)
+                (w.left - o.0 + mx, w.top - o.1 + my, w.right - o.0, w.bottom - o.1)
             }));
             Grid::new(cx, cy, &areas)
         }
